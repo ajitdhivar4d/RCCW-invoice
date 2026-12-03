@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { supabase } from "./lib/supabase";
 import html2pdf from "html2pdf.js";
 import "./style.css";
 
@@ -9,34 +10,28 @@ const initialInvoice = {
   companyState: "Rajasthan",
   companyStateCode: "08",
   companyPhone: "9024942219",
-
   invoiceNumber: "RC/001",
   invoiceDate: new Date().toISOString().slice(0, 10),
   deliveryNote: "",
-
   buyerName: "",
   buyerAddress: "",
   buyerGstin: "",
   buyerState: "Rajasthan",
   buyerStateCode: "08",
-
   consigneeName: "",
   consigneeAddress: "",
   consigneeGstin: "",
   consigneeState: "Rajasthan",
   consigneeStateCode: "08",
-
   taxType: "CGST_SGST",
   cgstRate: 9,
   sgstRate: 9,
   igstRate: 18,
   roundOff: 0,
-
   bankName: "RIGHT CUT CNC WORKS",
-  bankAccount: "",
+  bankAccount: "50200100695176",
   bankBranch: "JAGDAMBA NAGAR",
   bankIfsc: "HDFC0007731",
-
   declaration:
     "We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.",
 };
@@ -80,13 +75,22 @@ function money(value) {
 }
 
 function App() {
+  // INVOICE STATE
   const [invoice, setInvoice] = useState(initialInvoice);
   const [items, setItems] = useState([newItem()]);
   const [generatingPdf, setGeneratingPdf] = useState(false);
   const [pdfError, setPdfError] = useState("");
 
+  // INVOICE HISTORY STATE
+  const [activeView, setActiveView] = useState("create");
+  const [invoiceHistory, setInvoiceHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [historySearch, setHistorySearch] = useState("");
+
   const invoiceRef = useRef(null);
 
+  // UPDATE INVOICE FIELD
   const update = (key, value) => {
     setInvoice((prev) => ({
       ...prev,
@@ -94,20 +98,24 @@ function App() {
     }));
   };
 
+  // UPDATE PRODUCT
   const updateItem = (index, key, value) => {
     setItems((prev) =>
       prev.map((item, i) => (i === index ? { ...item, [key]: value } : item)),
     );
   };
 
+  // ADD PRODUCT
   const addItem = () => {
     setItems((prev) => [...prev, newItem()]);
   };
 
+  // REMOVE PRODUCT
   const removeItem = (index) => {
     setItems((prev) => prev.filter((_, i) => i !== index));
   };
 
+  // CALCULATE GST AND TOTALS
   const totals = useMemo(() => {
     const subtotal = items.reduce(
       (sum, item) => sum + Number(item.quantity || 0) * Number(item.rate || 0),
@@ -141,7 +149,7 @@ function App() {
     };
   }, [items, invoice]);
 
-  // Generate PDF directly in the browser. No backend required.
+  // GENERATE PDF + DOWNLOAD + SUPABASE CLOUD UPLOAD
   const generatePdf = async () => {
     try {
       setGeneratingPdf(true);
@@ -151,34 +159,87 @@ function App() {
         throw new Error("Invoice preview not found.");
       }
 
+      const safeInvoiceNumber = (invoice.invoiceNumber || "draft").replace(
+        /[^a-zA-Z0-9-_]/g,
+        "_",
+      );
+
+      const filename = `Invoice-${safeInvoiceNumber}-${Date.now()}.pdf`;
+
       const options = {
         margin: 0,
-        filename: `Invoice-${invoice.invoiceNumber || "draft"}.pdf`,
-
+        filename,
         image: {
           type: "jpeg",
           quality: 0.98,
         },
-
         html2canvas: {
           scale: 2,
           useCORS: true,
           backgroundColor: "#ffffff",
           logging: false,
         },
-
         jsPDF: {
           unit: "mm",
           format: "a4",
           orientation: "portrait",
         },
-
         pagebreak: {
           mode: ["avoid-all"],
         },
       };
 
-      await html2pdf().set(options).from(invoiceRef.current).save();
+      const pdfBlob = await html2pdf()
+        .set(options)
+        .from(invoiceRef.current)
+        .toPdf()
+        .get("pdf")
+        .then((pdf) => pdf.output("blob"));
+
+      // DOWNLOAD PDF LOCALLY
+      const downloadUrl = URL.createObjectURL(pdfBlob);
+      const link = document.createElement("a");
+
+      link.href = downloadUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+
+      // UPLOAD PDF TO SUPABASE STORAGE
+      const storagePath = filename;
+
+      const { error: uploadError } = await supabase.storage
+        .from("invoice-pdfs")
+        .upload(storagePath, pdfBlob, {
+          contentType: "application/pdf",
+          upsert: false,
+        });
+
+      if (uploadError) {
+        throw new Error(
+          `PDF downloaded, but cloud upload failed: ${uploadError.message}`,
+        );
+      }
+
+      // SAVE INVOICE INFORMATION IN SUPABASE DATABASE
+      const { error: databaseError } = await supabase.from("invoices").insert({
+        invoice_number: invoice.invoiceNumber || "Draft",
+        invoice_date: invoice.invoiceDate || null,
+        customer_name: invoice.buyerName || "",
+        total_amount: Number(totals.grandTotal) || 0,
+        storage_path: storagePath,
+      });
+
+      if (databaseError) {
+        throw new Error(
+          `PDF uploaded, but invoice history could not be saved: ${databaseError.message}`,
+        );
+      }
+
+      console.log("Invoice downloaded and saved to Supabase successfully.");
     } catch (error) {
       console.error("PDF error:", error);
       setPdfError(error.message || "PDF generation failed.");
@@ -187,458 +248,848 @@ function App() {
     }
   };
 
+  // LOAD INVOICE HISTORY FROM SUPABASE
+  const loadInvoiceHistory = async () => {
+    try {
+      setHistoryLoading(true);
+      setHistoryError("");
+
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("*")
+        .order("created_at", { ascending: false });
+
+      if (error) throw error;
+
+      // Check which PDF files still exist in Storage
+      const { data: files, error: storageError } = await supabase.storage
+        .from("invoice-pdfs")
+        .list("", { limit: 1000 });
+
+      if (storageError) throw storageError;
+
+      const existingFiles = new Set((files || []).map((file) => file.name));
+
+      const updatedHistory = (data || []).map((record) => ({
+        ...record,
+        pdfExists: existingFiles.has(record.storage_path),
+      }));
+
+      setInvoiceHistory(updatedHistory);
+    } catch (error) {
+      console.error("Invoice history error:", error);
+      setHistoryError(error.message || "Could not load invoice history.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  // DOWNLOAD A PREVIOUSLY SAVED PDF
+  const downloadSavedInvoice = async (record) => {
+    try {
+      setHistoryError("");
+
+      const { data, error } = await supabase.storage
+        .from("invoice-pdfs")
+        .download(record.storage_path);
+
+      if (error) throw error;
+
+      if (!data) {
+        throw new Error("PDF file is missing from Supabase Storage.");
+      }
+
+      const url = URL.createObjectURL(data);
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = `Invoice-${String(
+        record.invoice_number || "saved",
+      ).replace(/[^a-zA-Z0-9-_]/g, "_")}.pdf`;
+
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      console.error("Invoice download error:", error);
+      setHistoryError(
+        "PDF is missing or unavailable. You can delete this invoice record.",
+      );
+
+      loadInvoiceHistory();
+    }
+  };
+
+  // DELETE INVOICE RECORD AND ITS PDF
+  const deleteSavedInvoice = async (record) => {
+    const confirmed = window.confirm(
+      `Delete invoice ${record.invoice_number || ""}? This will permanently delete its PDF too.`,
+    );
+
+    if (!confirmed) return;
+
+    try {
+      setHistoryError("");
+
+      const { error: storageError } = await supabase.storage
+        .from("invoice-pdfs")
+        .remove([record.storage_path]);
+
+      if (storageError) throw storageError;
+
+      const { error: databaseError } = await supabase
+        .from("invoices")
+        .delete()
+        .eq("id", record.id);
+
+      if (databaseError) throw databaseError;
+
+      setInvoiceHistory((previous) =>
+        previous.filter((item) => item.id !== record.id),
+      );
+    } catch (error) {
+      console.error("Invoice delete error:", error);
+      setHistoryError(error.message || "Could not delete this invoice.");
+    }
+  };
+
+  // SEARCH FILTER
+  const filteredInvoiceHistory = invoiceHistory.filter((record) => {
+    const search = historySearch.trim().toLowerCase();
+
+    if (!search) return true;
+
+    return (
+      String(record.invoice_number || "")
+        .toLowerCase()
+        .includes(search) ||
+      String(record.customer_name || "")
+        .toLowerCase()
+        .includes(search)
+    );
+  });
+
+  // MAIN INVOICE APPLICATION
   return (
     <main className="app">
+      <style>{`
+        .topbar > div:last-child {
+          flex-wrap: wrap;
+        }
+
+        .topbar button.active {
+          background: #222;
+          color: #fff;
+        }
+
+        .history-page {
+          max-width: 1400px;
+          margin: 28px auto;
+          padding: 24px;
+          background: #fff;
+          border: 1px solid #e5e7eb;
+          border-radius: 12px;
+        }
+
+        .history-heading {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 16px;
+          margin-bottom: 20px;
+        }
+
+        .history-heading h2 {
+          margin: 0 0 6px;
+          color: #222;
+        }
+
+        .history-heading p {
+          margin: 0;
+          color: #6b7280;
+        }
+
+        .history-search {
+          width: 100%;
+          max-width: 420px;
+          box-sizing: border-box;
+          padding: 12px 14px;
+          margin: 0 0 20px;
+          border: 1px solid #d1d5db;
+          border-radius: 8px;
+          font: inherit;
+        }
+
+        .history-table-wrap {
+          width: 100%;
+          overflow-x: auto;
+        }
+
+        .history-table {
+          width: 100%;
+          border-collapse: collapse;
+          min-width: 760px;
+        }
+
+        .history-table th,
+        .history-table td {
+          padding: 13px 12px;
+          border-bottom: 1px solid #e5e7eb;
+          text-align: left;
+          white-space: nowrap;
+        }
+
+        .history-table th {
+          background: #f8fafc;
+          color: #374151;
+          font-size: 13px;
+        }
+
+        .history-table td {
+          color: #374151;
+          font-size: 14px;
+        }
+
+        .history-actions {
+          display: flex;
+          gap: 8px;
+        }
+
+        .history-actions button,
+        .history-heading button {
+          padding: 9px 13px;
+          border: 1px solid #d1d5db;
+          border-radius: 6px;
+          background: #fff;
+          cursor: pointer;
+        }
+
+        .history-actions .history-delete {
+          color: #b91c1c;
+          border-color: #fecaca;
+        }
+
+        .history-empty {
+          padding: 50px 20px;
+          text-align: center;
+          color: #6b7280;
+          background: #f9fafb;
+          border-radius: 8px;
+        }
+
+        .history-empty h3 {
+          margin: 0 0 8px;
+          color: #374151;
+        }
+
+        @media (max-width: 700px) {
+          .history-page {
+            margin: 14px;
+            padding: 16px;
+          }
+
+          .history-heading {
+            align-items: flex-start;
+            flex-direction: column;
+          }
+
+          .topbar {
+            gap: 14px;
+            align-items: flex-start;
+            flex-direction: column;
+          }
+        }
+      `}</style>
+
       <header className="topbar">
         <div>
           <h1>RIGHT CUT CNC WORKS</h1>
           <p>GST Invoice Generator</p>
         </div>
 
-        <span className="status">Editable Invoice</span>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+          }}
+        >
+          <button
+            type="button"
+            className={activeView === "create" ? "active" : ""}
+            onClick={() => setActiveView("create")}
+          >
+            Create Invoice
+          </button>
+
+          <button
+            type="button"
+            className={activeView === "history" ? "active" : ""}
+            onClick={() => {
+              setActiveView("history");
+              loadInvoiceHistory();
+            }}
+          >
+            Invoice History
+          </button>
+        </div>
       </header>
 
-      <div className="workspace">
-        {/* INVOICE EDITOR */}
-        <div className="editor">
-          <Section title="Company Details">
-            <Field
-              label="Company Name"
-              value={invoice.companyName}
-              onChange={(v) => update("companyName", v)}
-            />
-
-            <Field
-              label="GSTIN / UIN"
-              value={invoice.companyGstin}
-              onChange={(v) => update("companyGstin", v)}
-            />
-
-            <Field
-              label="Address"
-              value={invoice.companyAddress}
-              onChange={(v) => update("companyAddress", v)}
-            />
-
-            <Field
-              label="Phone"
-              value={invoice.companyPhone}
-              onChange={(v) => update("companyPhone", v)}
-            />
-
-            <Field
-              label="State"
-              value={invoice.companyState}
-              onChange={(v) => update("companyState", v)}
-            />
-
-            <Field
-              label="State Code"
-              value={invoice.companyStateCode}
-              onChange={(v) => update("companyStateCode", v)}
-            />
-          </Section>
-
-          <Section title="Invoice Details">
-            <Field
-              label="Invoice Number"
-              value={invoice.invoiceNumber}
-              onChange={(v) => update("invoiceNumber", v)}
-            />
-
-            <Field
-              label="Invoice Date"
-              type="date"
-              value={invoice.invoiceDate}
-              onChange={(v) => update("invoiceDate", v)}
-            />
-
-            <Field
-              label="Delivery Note"
-              value={invoice.deliveryNote}
-              onChange={(v) => update("deliveryNote", v)}
-            />
-          </Section>
-
-          <Section title="Buyer (Bill To)">
-            <Field
-              label="Buyer Name"
-              value={invoice.buyerName}
-              onChange={(v) => update("buyerName", v)}
-            />
-
-            <Field
-              label="Buyer GSTIN"
-              value={invoice.buyerGstin}
-              onChange={(v) => update("buyerGstin", v)}
-            />
-
-            <Field
-              label="Buyer Address"
-              value={invoice.buyerAddress}
-              onChange={(v) => update("buyerAddress", v)}
-            />
-
-            <Field
-              label="Buyer State"
-              value={invoice.buyerState}
-              onChange={(v) => update("buyerState", v)}
-            />
-
-            <Field
-              label="Buyer State Code"
-              value={invoice.buyerStateCode}
-              onChange={(v) => update("buyerStateCode", v)}
-            />
-          </Section>
-
-          <Section title="Consignee (Ship To)">
-            <Field
-              label="Consignee Name"
-              value={invoice.consigneeName}
-              onChange={(v) => update("consigneeName", v)}
-            />
-
-            <Field
-              label="Consignee GSTIN"
-              value={invoice.consigneeGstin}
-              onChange={(v) => update("consigneeGstin", v)}
-            />
-
-            <Field
-              label="Consignee Address"
-              value={invoice.consigneeAddress}
-              onChange={(v) => update("consigneeAddress", v)}
-            />
-
-            <Field
-              label="Consignee State"
-              value={invoice.consigneeState}
-              onChange={(v) => update("consigneeState", v)}
-            />
-
-            <Field
-              label="Consignee State Code"
-              value={invoice.consigneeStateCode}
-              onChange={(v) => update("consigneeStateCode", v)}
-            />
-          </Section>
-
-          <Section title="Products / Services">
-            <div className="full-width">
-              {items.map((item, index) => (
-                <div className="item-editor" key={index}>
-                  <div className="item-heading">
-                    <strong>Item {index + 1}</strong>
-
-                    {items.length > 1 && (
-                      <button
-                        type="button"
-                        className="remove-btn"
-                        onClick={() => removeItem(index)}
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="form-grid">
-                    <Field
-                      label="Description"
-                      value={item.description}
-                      onChange={(v) => updateItem(index, "description", v)}
-                    />
-
-                    <Field
-                      label="HSN / SAC"
-                      value={item.hsn}
-                      onChange={(v) => updateItem(index, "hsn", v)}
-                    />
-
-                    <Field
-                      label="Quantity"
-                      type="number"
-                      min="0"
-                      value={item.quantity}
-                      onChange={(v) => updateItem(index, "quantity", v)}
-                    />
-
-                    <Field
-                      label="Rate (₹)"
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={item.rate}
-                      onChange={(v) => updateItem(index, "rate", v)}
-                    />
-
-                    <Field
-                      label="Unit"
-                      value={item.unit}
-                      onChange={(v) => updateItem(index, "unit", v)}
-                    />
-                  </div>
-
-                  <p className="item-total">
-                    Amount: ₹
-                    {money(Number(item.quantity || 0) * Number(item.rate || 0))}
-                  </p>
-                </div>
-              ))}
-
-              <button type="button" className="add-btn" onClick={addItem}>
-                + Add Product / Service
-              </button>
+      {/* INVOICE HISTORY PAGE */}
+      {activeView === "history" ? (
+        <section className="history-page">
+          <div className="history-heading">
+            <div>
+              <h2>Invoice History</h2>
+              <p>All PDFs saved in your Supabase account</p>
             </div>
-          </Section>
-
-          <Section title="GST & Amount">
-            <label className="field">
-              <span>Tax Type</span>
-
-              <select
-                value={invoice.taxType}
-                onChange={(e) => update("taxType", e.target.value)}
-              >
-                <option value="CGST_SGST">CGST + SGST</option>
-                <option value="IGST">IGST</option>
-              </select>
-            </label>
-
-            {invoice.taxType === "CGST_SGST" ? (
-              <>
-                <Field
-                  label="CGST Rate (%)"
-                  type="number"
-                  value={invoice.cgstRate}
-                  onChange={(v) => update("cgstRate", v)}
-                />
-
-                <Field
-                  label="SGST Rate (%)"
-                  type="number"
-                  value={invoice.sgstRate}
-                  onChange={(v) => update("sgstRate", v)}
-                />
-              </>
-            ) : (
-              <Field
-                label="IGST Rate (%)"
-                type="number"
-                value={invoice.igstRate}
-                onChange={(v) => update("igstRate", v)}
-              />
-            )}
-
-            <Field
-              label="Round Off (₹)"
-              type="number"
-              step="0.01"
-              value={invoice.roundOff}
-              onChange={(v) => update("roundOff", v)}
-            />
-          </Section>
-
-          <Section title="Bank Details">
-            <Field
-              label="Bank Name"
-              value={invoice.bankName}
-              onChange={(v) => update("bankName", v)}
-            />
-
-            <Field
-              label="Account Number"
-              value={invoice.bankAccount}
-              onChange={(v) => update("bankAccount", v)}
-            />
-
-            <Field
-              label="Branch"
-              value={invoice.bankBranch}
-              onChange={(v) => update("bankBranch", v)}
-            />
-
-            <Field
-              label="IFSC Code"
-              value={invoice.bankIfsc}
-              onChange={(v) => update("bankIfsc", v)}
-            />
-
-            <Field
-              label="Declaration"
-              value={invoice.declaration}
-              onChange={(v) => update("declaration", v)}
-            />
-          </Section>
-        </div>
-
-        {/* LIVE INVOICE PREVIEW */}
-        <aside className="preview">
-          <div className="preview-header">
-            <h2>Live Invoice Preview</h2>
 
             <button
               type="button"
-              className="pdf-btn"
-              onClick={generatePdf}
-              disabled={generatingPdf}
+              onClick={loadInvoiceHistory}
+              disabled={historyLoading}
             >
-              {generatingPdf ? "Generating PDF..." : "Download PDF"}
+              {historyLoading ? "Refreshing..." : "Refresh"}
             </button>
           </div>
 
-          {pdfError && <p className="pdf-error">{pdfError}</p>}
+          <input
+            type="search"
+            className="history-search"
+            placeholder="Search invoice number or customer..."
+            value={historySearch}
+            onChange={(event) => setHistorySearch(event.target.value)}
+          />
 
-          {/* This element is converted into the PDF */}
-          <div className="invoice-paper" ref={invoiceRef}>
-            <h2 className="invoice-title">INVOICE</h2>
+          {historyError && <p className="pdf-error">{historyError}</p>}
 
-            <div className="invoice-company">
-              <h2>{invoice.companyName || "Company Name"}</h2>
-              <p>{invoice.companyAddress}</p>
-              <p>GSTIN: {invoice.companyGstin}</p>
+          {historyLoading ? (
+            <p>Loading invoices...</p>
+          ) : filteredInvoiceHistory.length === 0 ? (
+            <div className="history-empty">
+              <h3>No invoices found</h3>
+
               <p>
-                State: {invoice.companyState} | Code: {invoice.companyStateCode}
+                {invoiceHistory.length === 0
+                  ? "Generate an invoice and it will appear here after it is saved to the cloud."
+                  : "Try another invoice number or customer name."}
               </p>
-              <p>Phone: {invoice.companyPhone}</p>
             </div>
+          ) : (
+            <div className="history-table-wrap">
+              <table className="history-table">
+                <thead>
+                  <tr>
+                    <th>Invoice No.</th>
+                    <th>Date</th>
+                    <th>Customer</th>
+                    <th>Total Amount</th>
+                    <th>Saved On</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
 
-            <div className="invoice-meta">
-              <div>
-                <b>Invoice No.</b>
-                <br />
-                {invoice.invoiceNumber}
-              </div>
+                <tbody>
+                  {filteredInvoiceHistory.map((record) => (
+                    <tr key={record.id}>
+                      <td>{record.invoice_number || "—"}</td>
+                      <td>{record.invoice_date || "—"}</td>
+                      <td>{record.customer_name || "—"}</td>
+                      <td>₹{money(record.total_amount)}</td>
+                      <td>
+                        {record.created_at
+                          ? new Date(record.created_at).toLocaleDateString(
+                              "en-IN",
+                            )
+                          : "—"}
+                      </td>
 
-              <div>
-                <b>Dated</b>
-                <br />
-                {invoice.invoiceDate}
-              </div>
+                      <td className="history-actions">
+                        <button
+                          type="button"
+                          onClick={() => downloadSavedInvoice(record)}
+                          disabled={record.pdfExists === false}
+                          title={
+                            record.pdfExists === false
+                              ? "PDF file is missing"
+                              : "Download invoice PDF"
+                          }
+                        >
+                          {record.pdfExists === false
+                            ? "PDF Missing"
+                            : "Download"}
+                        </button>
 
-              <div>
-                <b>Delivery Note</b>
-                <br />
-                {invoice.deliveryNote}
-              </div>
+                        <button
+                          type="button"
+                          className="history-delete"
+                          onClick={() => deleteSavedInvoice(record)}
+                        >
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
+          )}
+        </section>
+      ) : (
+        /* CREATE INVOICE PAGE */
+        <div className="workspace">
+          {/* INVOICE EDITOR */}
+          <div className="editor">
+            <Section title="Company Details">
+              <Field
+                label="Company Name"
+                value={invoice.companyName}
+                onChange={(v) => update("companyName", v)}
+              />
 
-            <div className="party-grid">
-              <div>
-                <b>Consignee (Ship to)</b>
-                <p>{invoice.consigneeName}</p>
-                <p>{invoice.consigneeAddress}</p>
-                <p>GSTIN: {invoice.consigneeGstin}</p>
-                <p>
-                  State: {invoice.consigneeState} ({invoice.consigneeStateCode})
-                </p>
-              </div>
+              <Field
+                label="GSTIN / UIN"
+                value={invoice.companyGstin}
+                onChange={(v) => update("companyGstin", v)}
+              />
 
-              <div>
-                <b>Buyer (Bill to)</b>
-                <p>{invoice.buyerName}</p>
-                <p>{invoice.buyerAddress}</p>
-                <p>GSTIN: {invoice.buyerGstin}</p>
-                <p>
-                  State: {invoice.buyerState} ({invoice.buyerStateCode})
-                </p>
-              </div>
-            </div>
+              <Field
+                label="Address"
+                value={invoice.companyAddress}
+                onChange={(v) => update("companyAddress", v)}
+              />
 
-            <table className="invoice-table">
-              <thead>
-                <tr>
-                  <th>Sl.</th>
-                  <th>Description of Goods</th>
-                  <th>HSN</th>
-                  <th>Qty</th>
-                  <th>Rate</th>
-                  <th>Per</th>
-                  <th>Amount</th>
-                </tr>
-              </thead>
+              <Field
+                label="Phone"
+                value={invoice.companyPhone}
+                onChange={(v) => update("companyPhone", v)}
+              />
 
-              <tbody>
+              <Field
+                label="State"
+                value={invoice.companyState}
+                onChange={(v) => update("companyState", v)}
+              />
+
+              <Field
+                label="State Code"
+                value={invoice.companyStateCode}
+                onChange={(v) => update("companyStateCode", v)}
+              />
+            </Section>
+
+            <Section title="Invoice Details">
+              <Field
+                label="Invoice Number"
+                value={invoice.invoiceNumber}
+                onChange={(v) => update("invoiceNumber", v)}
+              />
+
+              <Field
+                label="Invoice Date"
+                type="date"
+                value={invoice.invoiceDate}
+                onChange={(v) => update("invoiceDate", v)}
+              />
+
+              <Field
+                label="Delivery Note"
+                value={invoice.deliveryNote}
+                onChange={(v) => update("deliveryNote", v)}
+              />
+            </Section>
+
+            <Section title="Buyer (Bill To)">
+              <Field
+                label="Buyer Name"
+                value={invoice.buyerName}
+                onChange={(v) => update("buyerName", v)}
+              />
+
+              <Field
+                label="Buyer GSTIN"
+                value={invoice.buyerGstin}
+                onChange={(v) => update("buyerGstin", v)}
+              />
+
+              <Field
+                label="Buyer Address"
+                value={invoice.buyerAddress}
+                onChange={(v) => update("buyerAddress", v)}
+              />
+
+              <Field
+                label="Buyer State"
+                value={invoice.buyerState}
+                onChange={(v) => update("buyerState", v)}
+              />
+
+              <Field
+                label="Buyer State Code"
+                value={invoice.buyerStateCode}
+                onChange={(v) => update("buyerStateCode", v)}
+              />
+            </Section>
+
+            <Section title="Consignee (Ship To)">
+              <Field
+                label="Consignee Name"
+                value={invoice.consigneeName}
+                onChange={(v) => update("consigneeName", v)}
+              />
+
+              <Field
+                label="Consignee GSTIN"
+                value={invoice.consigneeGstin}
+                onChange={(v) => update("consigneeGstin", v)}
+              />
+
+              <Field
+                label="Consignee Address"
+                value={invoice.consigneeAddress}
+                onChange={(v) => update("consigneeAddress", v)}
+              />
+
+              <Field
+                label="Consignee State"
+                value={invoice.consigneeState}
+                onChange={(v) => update("consigneeState", v)}
+              />
+
+              <Field
+                label="Consignee State Code"
+                value={invoice.consigneeStateCode}
+                onChange={(v) => update("consigneeStateCode", v)}
+              />
+            </Section>
+
+            <Section title="Products / Services">
+              <div className="full-width">
                 {items.map((item, index) => (
-                  <tr key={index}>
-                    <td>{index + 1}</td>
-                    <td>{item.description}</td>
-                    <td>{item.hsn}</td>
-                    <td>{item.quantity}</td>
-                    <td>{money(item.rate)}</td>
-                    <td>{item.unit}</td>
-                    <td>
+                  <div className="item-editor" key={index}>
+                    <div className="item-heading">
+                      <strong>Item {index + 1}</strong>
+
+                      {items.length > 1 && (
+                        <button
+                          type="button"
+                          className="remove-btn"
+                          onClick={() => removeItem(index)}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="form-grid">
+                      <Field
+                        label="Description"
+                        value={item.description}
+                        onChange={(v) => updateItem(index, "description", v)}
+                      />
+
+                      <Field
+                        label="HSN / SAC"
+                        value={item.hsn}
+                        onChange={(v) => updateItem(index, "hsn", v)}
+                      />
+
+                      <Field
+                        label="Quantity"
+                        type="number"
+                        min="0"
+                        value={item.quantity}
+                        onChange={(v) => updateItem(index, "quantity", v)}
+                      />
+
+                      <Field
+                        label="Rate (₹)"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={item.rate}
+                        onChange={(v) => updateItem(index, "rate", v)}
+                      />
+
+                      <Field
+                        label="Unit"
+                        value={item.unit}
+                        onChange={(v) => updateItem(index, "unit", v)}
+                      />
+                    </div>
+
+                    <p className="item-total">
+                      Amount: ₹
                       {money(
                         Number(item.quantity || 0) * Number(item.rate || 0),
                       )}
-                    </td>
-                  </tr>
+                    </p>
+                  </div>
                 ))}
-              </tbody>
-            </table>
 
-            <div className="tax-summary">
-              <div>
-                <span>Subtotal</span>
-                <b>₹{money(totals.subtotal)}</b>
+                <button type="button" className="add-btn" onClick={addItem}>
+                  + Add Product / Service
+                </button>
               </div>
+            </Section>
+
+            <Section title="GST & Amount">
+              <label className="field">
+                <span>Tax Type</span>
+
+                <select
+                  value={invoice.taxType}
+                  onChange={(e) => update("taxType", e.target.value)}
+                >
+                  <option value="CGST_SGST">CGST + SGST</option>
+                  <option value="IGST">IGST</option>
+                </select>
+              </label>
 
               {invoice.taxType === "CGST_SGST" ? (
                 <>
-                  <div>
-                    <span>CGST ({invoice.cgstRate}%)</span>
-                    <b>₹{money(totals.cgst)}</b>
-                  </div>
+                  <Field
+                    label="CGST Rate (%)"
+                    type="number"
+                    value={invoice.cgstRate}
+                    onChange={(v) => update("cgstRate", v)}
+                  />
 
-                  <div>
-                    <span>SGST ({invoice.sgstRate}%)</span>
-                    <b>₹{money(totals.sgst)}</b>
-                  </div>
+                  <Field
+                    label="SGST Rate (%)"
+                    type="number"
+                    value={invoice.sgstRate}
+                    onChange={(v) => update("sgstRate", v)}
+                  />
                 </>
               ) : (
-                <div>
-                  <span>IGST ({invoice.igstRate}%)</span>
-                  <b>₹{money(totals.igst)}</b>
-                </div>
+                <Field
+                  label="IGST Rate (%)"
+                  type="number"
+                  value={invoice.igstRate}
+                  onChange={(v) => update("igstRate", v)}
+                />
               )}
 
-              <div>
-                <span>Round Off</span>
-                <b>₹{money(totals.roundOff)}</b>
-              </div>
+              <Field
+                label="Round Off (₹)"
+                type="number"
+                step="0.01"
+                value={invoice.roundOff}
+                onChange={(v) => update("roundOff", v)}
+              />
+            </Section>
 
-              <div className="grand-total">
-                <span>Grand Total</span>
-                <b>₹{money(totals.grandTotal)}</b>
-              </div>
-            </div>
+            <Section title="Bank Details">
+              <Field
+                label="Bank Name"
+                value={invoice.bankName}
+                onChange={(v) => update("bankName", v)}
+              />
 
-            <div className="bank-preview">
-              <b>Bank Details</b>
-              <p>Bank: {invoice.bankName}</p>
-              <p>A/c No.: {invoice.bankAccount}</p>
-              <p>Branch: {invoice.bankBranch}</p>
-              <p>IFSC: {invoice.bankIfsc}</p>
-            </div>
+              <Field
+                label="Account Number"
+                value={invoice.bankAccount}
+                onChange={(v) => update("bankAccount", v)}
+              />
 
-            <div className="declaration-preview">{invoice.declaration}</div>
+              <Field
+                label="Branch"
+                value={invoice.bankBranch}
+                onChange={(v) => update("bankBranch", v)}
+              />
 
-            <div className="signature">
-              <b>For {invoice.companyName}</b>
-              <span>Authorised Signatory</span>
-            </div>
+              <Field
+                label="IFSC Code"
+                value={invoice.bankIfsc}
+                onChange={(v) => update("bankIfsc", v)}
+              />
 
-            <p className="computer-generated">
-              This is a Computer-Generated Invoice
-            </p>
+              <Field
+                label="Declaration"
+                value={invoice.declaration}
+                onChange={(v) => update("declaration", v)}
+              />
+            </Section>
           </div>
 
-          <p className="preview-note">
-            Your invoice preview updates automatically. Download your PDF
-            whenever ready.
-          </p>
-        </aside>
-      </div>
+          {/* LIVE INVOICE PREVIEW */}
+          <aside className="preview">
+            <div className="preview-header">
+              <h2>Live Invoice Preview</h2>
+
+              <button
+                type="button"
+                className="pdf-btn"
+                onClick={generatePdf}
+                disabled={generatingPdf}
+              >
+                {generatingPdf ? "Generating PDF..." : "Download PDF"}
+              </button>
+            </div>
+
+            {pdfError && <p className="pdf-error">{pdfError}</p>}
+
+            {/* THIS ELEMENT IS CONVERTED INTO THE PDF */}
+            <div className="invoice-paper" ref={invoiceRef}>
+              <h2 className="invoice-title">INVOICE</h2>
+
+              <div className="invoice-company">
+                <h2>{invoice.companyName || "Company Name"}</h2>
+
+                <p>{invoice.companyAddress}</p>
+                <p>GSTIN: {invoice.companyGstin}</p>
+
+                <p>
+                  State: {invoice.companyState} | Code:{" "}
+                  {invoice.companyStateCode}
+                </p>
+
+                <p>Phone: {invoice.companyPhone}</p>
+              </div>
+
+              <div className="invoice-meta">
+                <div>
+                  <b>Invoice No.</b>
+                  <br />
+                  {invoice.invoiceNumber}
+                </div>
+
+                <div>
+                  <b>Dated</b>
+                  <br />
+                  {invoice.invoiceDate}
+                </div>
+
+                <div>
+                  <b>Delivery Note</b>
+                  <br />
+                  {invoice.deliveryNote}
+                </div>
+              </div>
+
+              <div className="party-grid">
+                <div>
+                  <b>Consignee (Ship to)</b>
+                  <p>{invoice.consigneeName}</p>
+                  <p>{invoice.consigneeAddress}</p>
+                  <p>GSTIN: {invoice.consigneeGstin}</p>
+
+                  <p>
+                    State: {invoice.consigneeState} (
+                    {invoice.consigneeStateCode})
+                  </p>
+                </div>
+
+                <div>
+                  <b>Buyer (Bill to)</b>
+                  <p>{invoice.buyerName}</p>
+                  <p>{invoice.buyerAddress}</p>
+                  <p>GSTIN: {invoice.buyerGstin}</p>
+
+                  <p>
+                    State: {invoice.buyerState} ({invoice.buyerStateCode})
+                  </p>
+                </div>
+              </div>
+
+              <table className="invoice-table">
+                <thead>
+                  <tr>
+                    <th>Sl.</th>
+                    <th>Description of Goods</th>
+                    <th>HSN</th>
+                    <th>Qty</th>
+                    <th>Rate</th>
+                    <th>Per</th>
+                    <th>Amount</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {items.map((item, index) => (
+                    <tr key={index}>
+                      <td>{index + 1}</td>
+                      <td>{item.description}</td>
+                      <td>{item.hsn}</td>
+                      <td>{item.quantity}</td>
+                      <td>{money(item.rate)}</td>
+                      <td>{item.unit}</td>
+                      <td>
+                        {money(
+                          Number(item.quantity || 0) * Number(item.rate || 0),
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+
+              <div className="tax-summary">
+                <div>
+                  <span>Subtotal</span>
+                  <b>₹{money(totals.subtotal)}</b>
+                </div>
+
+                {invoice.taxType === "CGST_SGST" ? (
+                  <>
+                    <div>
+                      <span>CGST ({invoice.cgstRate}%)</span>
+                      <b>₹{money(totals.cgst)}</b>
+                    </div>
+
+                    <div>
+                      <span>SGST ({invoice.sgstRate}%)</span>
+                      <b>₹{money(totals.sgst)}</b>
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <span>IGST ({invoice.igstRate}%)</span>
+                    <b>₹{money(totals.igst)}</b>
+                  </div>
+                )}
+
+                <div>
+                  <span>Round Off</span>
+                  <b>₹{money(totals.roundOff)}</b>
+                </div>
+
+                <div className="grand-total">
+                  <span>Grand Total</span>
+                  <b>₹{money(totals.grandTotal)}</b>
+                </div>
+              </div>
+
+              <div className="bank-preview">
+                <b>Bank Details</b>
+                <p>Bank: {invoice.bankName}</p>
+                <p>A/c No.: {invoice.bankAccount}</p>
+                <p>Branch: {invoice.bankBranch}</p>
+                <p>IFSC: {invoice.bankIfsc}</p>
+              </div>
+
+              <div className="declaration-preview">{invoice.declaration}</div>
+
+              <div className="signature">
+                <b>For {invoice.companyName}</b>
+                <span>Authorised Signatory</span>
+              </div>
+
+              <p className="computer-generated">
+                This is a Computer-Generated Invoice
+              </p>
+            </div>
+
+            <p className="preview-note">
+              Your invoice preview updates automatically. Download your PDF
+              whenever ready.
+            </p>
+          </aside>
+        </div>
+      )}
     </main>
   );
 }
