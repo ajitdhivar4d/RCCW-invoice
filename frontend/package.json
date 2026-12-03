@@ -12,6 +12,7 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
     "html2pdf.js": "^0.14.0",
+    "pdf-lib": "^1.17.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

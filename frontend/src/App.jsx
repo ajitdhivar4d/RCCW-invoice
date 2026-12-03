@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { supabase } from "./lib/supabase";
 import html2pdf from "html2pdf.js";
+import { PDFDocument } from "pdf-lib";
 import "./style.css";
 
 const initialInvoice = {
@@ -87,6 +88,10 @@ function App() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [historySearch, setHistorySearch] = useState("");
+
+  // PDF SELECTION AND MERGE STATE
+  const [selectedInvoiceIds, setSelectedInvoiceIds] = useState([]);
+  const [mergingPdf, setMergingPdf] = useState(false);
 
   const invoiceRef = useRef(null);
 
@@ -261,7 +266,7 @@ function App() {
 
       if (error) throw error;
 
-      // Check which PDF files still exist in Storage
+      // CHECK WHICH PDF FILES STILL EXIST IN STORAGE
       const { data: files, error: storageError } = await supabase.storage
         .from("invoice-pdfs")
         .list("", { limit: 1000 });
@@ -276,6 +281,15 @@ function App() {
       }));
 
       setInvoiceHistory(updatedHistory);
+
+      // Remove selections for records that no longer exist
+      const availableIds = updatedHistory
+        .filter((record) => record.pdfExists)
+        .map((record) => record.id);
+
+      setSelectedInvoiceIds((previous) =>
+        previous.filter((id) => availableIds.includes(id)),
+      );
     } catch (error) {
       console.error("Invoice history error:", error);
       setHistoryError(error.message || "Could not load invoice history.");
@@ -322,6 +336,106 @@ function App() {
     }
   };
 
+  // MERGE SELECTED INVOICES INTO ONE PDF
+  const mergeSelectedInvoices = async () => {
+    try {
+      setMergingPdf(true);
+      setHistoryError("");
+
+      const selectedRecords = invoiceHistory.filter(
+        (record) =>
+          selectedInvoiceIds.includes(record.id) && record.pdfExists === true,
+      );
+
+      if (selectedRecords.length === 0) {
+        throw new Error("Please select at least one available PDF.");
+      }
+
+      const mergedPdf = await PDFDocument.create();
+
+      // DOWNLOAD EACH SELECTED PDF AND COPY ITS PAGES
+      for (const record of selectedRecords) {
+        const { data, error } = await supabase.storage
+          .from("invoice-pdfs")
+          .download(record.storage_path);
+
+        if (error || !data) {
+          throw new Error(
+            `Could not download invoice ${record.invoice_number || ""}. ${
+              error?.message || ""
+            }`,
+          );
+        }
+
+        const pdfBytes = await data.arrayBuffer();
+        const sourcePdf = await PDFDocument.load(pdfBytes);
+
+        const copiedPages = await mergedPdf.copyPages(
+          sourcePdf,
+          sourcePdf.getPageIndices(),
+        );
+
+        copiedPages.forEach((page) => {
+          mergedPdf.addPage(page);
+        });
+      }
+
+      if (mergedPdf.getPageCount() === 0) {
+        throw new Error("The selected PDFs do not contain any pages.");
+      }
+
+      // CREATE ONE COMBINED PDF
+      const mergedBytes = await mergedPdf.save();
+
+      const blob = new Blob([mergedBytes], {
+        type: "application/pdf",
+      });
+
+      // DOWNLOAD COMBINED PDF LOCALLY
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = `RCCW-Combined-Invoices-${Date.now()}.pdf`;
+
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      console.error("Merge PDF error:", error);
+      setHistoryError(error.message || "Could not merge selected PDFs.");
+    } finally {
+      setMergingPdf(false);
+    }
+  };
+
+  // SELECT ALL AVAILABLE INVOICES
+  const selectAllInvoices = () => {
+    const ids = invoiceHistory
+      .filter((record) => record.pdfExists === true)
+      .map((record) => record.id);
+
+    setSelectedInvoiceIds(ids);
+  };
+
+  // CLEAR SELECTION
+  const clearSelection = () => {
+    setSelectedInvoiceIds([]);
+  };
+
+  // SELECT OR DESELECT ONE INVOICE
+  const toggleInvoiceSelection = (recordId, checked) => {
+    setSelectedInvoiceIds((previous) =>
+      checked
+        ? previous.includes(recordId)
+          ? previous
+          : [...previous, recordId]
+        : previous.filter((id) => id !== recordId),
+    );
+  };
+
   // DELETE INVOICE RECORD AND ITS PDF
   const deleteSavedInvoice = async (record) => {
     const confirmed = window.confirm(
@@ -349,6 +463,10 @@ function App() {
       setInvoiceHistory((previous) =>
         previous.filter((item) => item.id !== record.id),
       );
+
+      setSelectedInvoiceIds((previous) =>
+        previous.filter((id) => id !== record.id),
+      );
     } catch (error) {
       console.error("Invoice delete error:", error);
       setHistoryError(error.message || "Could not delete this invoice.");
@@ -370,6 +488,30 @@ function App() {
         .includes(search)
     );
   });
+
+  // AVAILABLE RECORDS IN CURRENT SEARCH RESULTS
+  const visibleAvailableRecords = filteredInvoiceHistory.filter(
+    (record) => record.pdfExists === true,
+  );
+
+  const allVisibleSelected =
+    visibleAvailableRecords.length > 0 &&
+    visibleAvailableRecords.every((record) =>
+      selectedInvoiceIds.includes(record.id),
+    );
+
+  // SELECT / DESELECT ALL VISIBLE SEARCH RESULTS
+  const toggleVisibleSelection = (checked) => {
+    const visibleIds = visibleAvailableRecords.map((record) => record.id);
+
+    setSelectedInvoiceIds((previous) => {
+      if (checked) {
+        return [...new Set([...previous, ...visibleIds])];
+      }
+
+      return previous.filter((id) => !visibleIds.includes(id));
+    });
+  };
 
   // MAIN INVOICE APPLICATION
   return (
@@ -411,6 +553,12 @@ function App() {
           color: #6b7280;
         }
 
+        .history-toolbar {
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+
         .history-search {
           width: 100%;
           max-width: 420px;
@@ -430,7 +578,7 @@ function App() {
         .history-table {
           width: 100%;
           border-collapse: collapse;
-          min-width: 760px;
+          min-width: 800px;
         }
 
         .history-table th,
@@ -452,18 +600,37 @@ function App() {
           font-size: 14px;
         }
 
+        .history-table input[type="checkbox"] {
+          width: 17px;
+          height: 17px;
+          cursor: pointer;
+          accent-color: #222;
+        }
+
         .history-actions {
           display: flex;
           gap: 8px;
         }
 
         .history-actions button,
-        .history-heading button {
+        .history-toolbar button {
           padding: 9px 13px;
           border: 1px solid #d1d5db;
           border-radius: 6px;
           background: #fff;
           cursor: pointer;
+        }
+
+        .history-toolbar button:disabled,
+        .history-actions button:disabled {
+          opacity: 0.5;
+          cursor: not-allowed;
+        }
+
+        .history-toolbar .merge-button {
+          background: #222;
+          color: #fff;
+          border-color: #222;
         }
 
         .history-actions .history-delete {
@@ -493,6 +660,10 @@ function App() {
           .history-heading {
             align-items: flex-start;
             flex-direction: column;
+          }
+
+          .history-toolbar {
+            width: 100%;
           }
 
           .topbar {
@@ -546,13 +717,49 @@ function App() {
               <p>All PDFs saved in your Supabase account</p>
             </div>
 
-            <button
-              type="button"
-              onClick={loadInvoiceHistory}
-              disabled={historyLoading}
-            >
-              {historyLoading ? "Refreshing..." : "Refresh"}
-            </button>
+            <div className="history-toolbar">
+              <button
+                type="button"
+                onClick={selectAllInvoices}
+                disabled={
+                  historyLoading ||
+                  invoiceHistory.every((record) => record.pdfExists !== true)
+                }
+              >
+                Select All
+              </button>
+
+              <button
+                type="button"
+                className="merge-button"
+                onClick={mergeSelectedInvoices}
+                disabled={
+                  selectedInvoiceIds.length === 0 ||
+                  historyLoading ||
+                  mergingPdf
+                }
+              >
+                {mergingPdf
+                  ? "Merging PDFs..."
+                  : `Merge & Download (${selectedInvoiceIds.length})`}
+              </button>
+
+              <button
+                type="button"
+                onClick={clearSelection}
+                disabled={selectedInvoiceIds.length === 0}
+              >
+                Clear Selection
+              </button>
+
+              <button
+                type="button"
+                onClick={loadInvoiceHistory}
+                disabled={historyLoading || mergingPdf}
+              >
+                {historyLoading ? "Refreshing..." : "Refresh"}
+              </button>
+            </div>
           </div>
 
           <input
@@ -582,6 +789,17 @@ function App() {
               <table className="history-table">
                 <thead>
                   <tr>
+                    <th>
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={(event) =>
+                          toggleVisibleSelection(event.target.checked)
+                        }
+                        disabled={visibleAvailableRecords.length === 0}
+                        title="Select or deselect visible available PDFs"
+                      />
+                    </th>
                     <th>Invoice No.</th>
                     <th>Date</th>
                     <th>Customer</th>
@@ -594,6 +812,25 @@ function App() {
                 <tbody>
                   {filteredInvoiceHistory.map((record) => (
                     <tr key={record.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={selectedInvoiceIds.includes(record.id)}
+                          disabled={record.pdfExists !== true || mergingPdf}
+                          onChange={(event) =>
+                            toggleInvoiceSelection(
+                              record.id,
+                              event.target.checked,
+                            )
+                          }
+                          title={
+                            record.pdfExists !== true
+                              ? "PDF file is missing"
+                              : "Select invoice for merging"
+                          }
+                        />
+                      </td>
+
                       <td>{record.invoice_number || "—"}</td>
                       <td>{record.invoice_date || "—"}</td>
                       <td>{record.customer_name || "—"}</td>
@@ -610,14 +847,14 @@ function App() {
                         <button
                           type="button"
                           onClick={() => downloadSavedInvoice(record)}
-                          disabled={record.pdfExists === false}
+                          disabled={record.pdfExists !== true || mergingPdf}
                           title={
-                            record.pdfExists === false
+                            record.pdfExists !== true
                               ? "PDF file is missing"
                               : "Download invoice PDF"
                           }
                         >
-                          {record.pdfExists === false
+                          {record.pdfExists !== true
                             ? "PDF Missing"
                             : "Download"}
                         </button>
@@ -626,6 +863,7 @@ function App() {
                           type="button"
                           className="history-delete"
                           onClick={() => deleteSavedInvoice(record)}
+                          disabled={mergingPdf}
                         >
                           Delete
                         </button>
