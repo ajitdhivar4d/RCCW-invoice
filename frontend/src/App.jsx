@@ -93,6 +93,14 @@ function App() {
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState([]);
   const [mergingPdf, setMergingPdf] = useState(false);
 
+  // WHATSAPP STATE
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [sharePhone, setSharePhone] = useState("");
+  const [savedWhatsappNumbers, setSavedWhatsappNumbers] = useState([]);
+  const [shareTarget, setShareTarget] = useState(null);
+  const [sharingInvoice, setSharingInvoice] = useState(false);
+  const [shareError, setShareError] = useState("");
+
   const invoiceRef = useRef(null);
 
   // UPDATE INVOICE FIELD
@@ -154,15 +162,90 @@ function App() {
     };
   }, [items, invoice]);
 
+  // CREATE PDF BLOB WITHOUT DOWNLOADING
+  const createInvoicePdfBlob = async () => {
+    if (!invoiceRef.current) {
+      throw new Error("Invoice preview not found.");
+    }
+
+    const options = {
+      margin: 0,
+      image: {
+        type: "jpeg",
+        quality: 0.98,
+      },
+      html2canvas: {
+        scale: 2,
+        useCORS: true,
+        backgroundColor: "#ffffff",
+        logging: false,
+      },
+      jsPDF: {
+        unit: "mm",
+        format: "a4",
+        orientation: "portrait",
+      },
+      pagebreak: {
+        mode: ["avoid-all"],
+      },
+    };
+
+    return html2pdf()
+      .set(options)
+      .from(invoiceRef.current)
+      .toPdf()
+      .get("pdf")
+      .then((pdf) => pdf.output("blob"));
+  };
+
+  // UPLOAD NEW INVOICE PDF AND SAVE DATABASE RECORD
+  const saveNewInvoicePdf = async (pdfBlob) => {
+    const safeInvoiceNumber = (invoice.invoiceNumber || "draft").replace(
+      /[^a-zA-Z0-9-_]/g,
+      "_",
+    );
+
+    const filename = `Invoice-${safeInvoiceNumber}-${Date.now()}.pdf`;
+
+    const { error: uploadError } = await supabase.storage
+      .from("invoice-pdfs")
+      .upload(filename, pdfBlob, {
+        contentType: "application/pdf",
+        upsert: false,
+      });
+
+    if (uploadError) {
+      throw new Error(`PDF upload failed: ${uploadError.message}`);
+    }
+
+    const { data: savedInvoice, error: databaseError } = await supabase
+      .from("invoices")
+      .insert({
+        invoice_number: invoice.invoiceNumber || "Draft",
+        invoice_date: invoice.invoiceDate || null,
+        customer_name: invoice.buyerName || "",
+        total_amount: Number(totals.grandTotal) || 0,
+        storage_path: filename,
+      })
+      .select()
+      .single();
+
+    if (databaseError) {
+      throw new Error(
+        `PDF uploaded, but invoice history could not be saved: ${databaseError.message}`,
+      );
+    }
+
+    return savedInvoice;
+  };
+
   // GENERATE PDF + DOWNLOAD + SUPABASE CLOUD UPLOAD
   const generatePdf = async () => {
     try {
       setGeneratingPdf(true);
       setPdfError("");
 
-      if (!invoiceRef.current) {
-        throw new Error("Invoice preview not found.");
-      }
+      const pdfBlob = await createInvoicePdfBlob();
 
       const safeInvoiceNumber = (invoice.invoiceNumber || "draft").replace(
         /[^a-zA-Z0-9-_]/g,
@@ -170,36 +253,6 @@ function App() {
       );
 
       const filename = `Invoice-${safeInvoiceNumber}-${Date.now()}.pdf`;
-
-      const options = {
-        margin: 0,
-        filename,
-        image: {
-          type: "jpeg",
-          quality: 0.98,
-        },
-        html2canvas: {
-          scale: 2,
-          useCORS: true,
-          backgroundColor: "#ffffff",
-          logging: false,
-        },
-        jsPDF: {
-          unit: "mm",
-          format: "a4",
-          orientation: "portrait",
-        },
-        pagebreak: {
-          mode: ["avoid-all"],
-        },
-      };
-
-      const pdfBlob = await html2pdf()
-        .set(options)
-        .from(invoiceRef.current)
-        .toPdf()
-        .get("pdf")
-        .then((pdf) => pdf.output("blob"));
 
       // DOWNLOAD PDF LOCALLY
       const downloadUrl = URL.createObjectURL(pdfBlob);
@@ -214,11 +267,9 @@ function App() {
       setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
 
       // UPLOAD PDF TO SUPABASE STORAGE
-      const storagePath = filename;
-
       const { error: uploadError } = await supabase.storage
         .from("invoice-pdfs")
-        .upload(storagePath, pdfBlob, {
+        .upload(filename, pdfBlob, {
           contentType: "application/pdf",
           upsert: false,
         });
@@ -235,7 +286,7 @@ function App() {
         invoice_date: invoice.invoiceDate || null,
         customer_name: invoice.buyerName || "",
         total_amount: Number(totals.grandTotal) || 0,
-        storage_path: storagePath,
+        storage_path: filename,
       });
 
       if (databaseError) {
@@ -244,7 +295,7 @@ function App() {
         );
       }
 
-      console.log("Invoice downloaded and saved to Supabase successfully.");
+      console.log("Invoice downloaded and saved successfully.");
     } catch (error) {
       console.error("PDF error:", error);
       setPdfError(error.message || "PDF generation failed.");
@@ -266,7 +317,6 @@ function App() {
 
       if (error) throw error;
 
-      // CHECK WHICH PDF FILES STILL EXIST IN STORAGE
       const { data: files, error: storageError } = await supabase.storage
         .from("invoice-pdfs")
         .list("", { limit: 1000 });
@@ -282,7 +332,6 @@ function App() {
 
       setInvoiceHistory(updatedHistory);
 
-      // Remove selections for records that no longer exist
       const availableIds = updatedHistory
         .filter((record) => record.pdfExists)
         .map((record) => record.id);
@@ -353,7 +402,6 @@ function App() {
 
       const mergedPdf = await PDFDocument.create();
 
-      // DOWNLOAD EACH SELECTED PDF AND COPY ITS PAGES
       for (const record of selectedRecords) {
         const { data, error } = await supabase.storage
           .from("invoice-pdfs")
@@ -375,23 +423,19 @@ function App() {
           sourcePdf.getPageIndices(),
         );
 
-        copiedPages.forEach((page) => {
-          mergedPdf.addPage(page);
-        });
+        copiedPages.forEach((page) => mergedPdf.addPage(page));
       }
 
       if (mergedPdf.getPageCount() === 0) {
         throw new Error("The selected PDFs do not contain any pages.");
       }
 
-      // CREATE ONE COMBINED PDF
       const mergedBytes = await mergedPdf.save();
 
       const blob = new Blob([mergedBytes], {
         type: "application/pdf",
       });
 
-      // DOWNLOAD COMBINED PDF LOCALLY
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
 
@@ -473,6 +517,180 @@ function App() {
     }
   };
 
+  // LOAD REMEMBERED WHATSAPP NUMBERS
+  const loadWhatsappNumbers = async () => {
+    const { data, error } = await supabase
+      .from("whatsapp_contacts")
+      .select("phone")
+      .order("last_used_at", { ascending: false });
+
+    if (error) {
+      console.error("WhatsApp contacts error:", error);
+      setShareError("Could not load saved WhatsApp numbers.");
+      return;
+    }
+
+    setSavedWhatsappNumbers(data || []);
+  };
+
+  // OPEN SHARE POPUP FOR NEW INVOICE
+  const openNewInvoiceShare = () => {
+    setShareTarget(null);
+    setSharePhone("");
+    setShareError("");
+    setShareModalOpen(true);
+    loadWhatsappNumbers();
+  };
+
+  // OPEN SHARE POPUP FOR OLD INVOICE
+  const openHistoryInvoiceShare = (record) => {
+    setShareTarget(record);
+    setSharePhone("");
+    setShareError("");
+    setShareModalOpen(true);
+    loadWhatsappNumbers();
+  };
+
+  // REMEMBER WHATSAPP NUMBER
+  const rememberWhatsappNumber = async (phone) => {
+    const { error } = await supabase.from("whatsapp_contacts").upsert(
+      {
+        phone,
+        last_used_at: new Date().toISOString(),
+      },
+      {
+        onConflict: "phone",
+      },
+    );
+
+    if (error) throw error;
+  };
+
+  // SHARE INVOICE THROUGH WHATSAPP
+  const handleWhatsAppShare = async () => {
+    try {
+      setSharingInvoice(true);
+      setShareError("");
+
+      const phone = sharePhone.replace(/\D/g, "");
+
+      if (!/^\d{10,15}$/.test(phone)) {
+        throw new Error(
+          "Enter a valid WhatsApp number with country code, e.g. 919876543210.",
+        );
+      }
+
+      let pdfBlob;
+      let invoiceRecord;
+
+      if (shareTarget) {
+        // GET EXISTING INVOICE PDF
+        const { data, error } = await supabase.storage
+          .from("invoice-pdfs")
+          .download(shareTarget.storage_path);
+
+        if (error || !data) {
+          throw new Error("Could not retrieve the saved invoice PDF.");
+        }
+
+        pdfBlob = data;
+        invoiceRecord = shareTarget;
+      } else {
+        // GENERATE NEW PDF WITHOUT CLICKING DOWNLOAD
+        pdfBlob = await createInvoicePdfBlob();
+
+        // SAVE NEW PDF AND INVOICE RECORD
+        invoiceRecord = await saveNewInvoicePdf(pdfBlob);
+      }
+
+      // REMEMBER NUMBER
+      await rememberWhatsappNumber(phone);
+
+      // SAVE SHARE ATTEMPT
+      const { error: shareError } = await supabase
+        .from("invoice_shares")
+        .insert({
+          invoice_id: invoiceRecord.id,
+          whatsapp_number: phone,
+          share_status: "initiated",
+        });
+
+      if (shareError) throw shareError;
+
+      const message = `Hello, please find your invoice from RIGHT CUT CNC WORKS.
+
+Invoice No: ${invoiceRecord.invoice_number || ""}
+Amount: ₹${money(invoiceRecord.total_amount)}
+
+Thank you for your business!`;
+
+      const safeNumber = String(
+        invoiceRecord.invoice_number || "saved",
+      ).replace(/[^a-zA-Z0-9-_]/g, "_");
+
+      const file = new File([pdfBlob], `Invoice-${safeNumber}.pdf`, {
+        type: "application/pdf",
+      });
+
+      // SHARE PDF THROUGH NATIVE DEVICE SHARE SHEET WHEN SUPPORTED
+      if (
+        navigator.share &&
+        navigator.canShare &&
+        navigator.canShare({ files: [file] })
+      ) {
+        await navigator.share({
+          title: "Right Cut CNC Works Invoice",
+          text: message,
+          files: [file],
+        });
+      } else {
+        // FALLBACK FOR BROWSERS WITHOUT FILE SHARING
+        // DOWNLOAD PDF AND OPEN WHATSAPP WITH MESSAGE
+        const url = URL.createObjectURL(pdfBlob);
+        const link = document.createElement("a");
+
+        link.href = url;
+        link.download = file.name;
+
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+
+        const whatsappUrl = `https://wa.me/${phone}?text=${encodeURIComponent(
+          message,
+        )}`;
+
+        window.location.href = whatsappUrl;
+      }
+
+      setShareModalOpen(false);
+      setSharePhone("");
+
+      await loadWhatsappNumbers();
+
+      if (!shareTarget) {
+        setPdfError("");
+      }
+
+      if (activeView === "history") {
+        await loadInvoiceHistory();
+      }
+    } catch (error) {
+      if (error.name === "AbortError") {
+        // User closed the native share sheet.
+        // The invoice and number are already saved.
+        return;
+      }
+
+      console.error("WhatsApp share error:", error);
+      setShareError(error.message || "Could not prepare WhatsApp sharing.");
+    } finally {
+      setSharingInvoice(false);
+    }
+  };
+
   // SEARCH FILTER
   const filteredInvoiceHistory = invoiceHistory.filter((record) => {
     const search = historySearch.trim().toLowerCase();
@@ -513,7 +731,6 @@ function App() {
     });
   };
 
-  // MAIN INVOICE APPLICATION
   return (
     <main className="app">
       <style>{`
@@ -578,7 +795,7 @@ function App() {
         .history-table {
           width: 100%;
           border-collapse: collapse;
-          min-width: 800px;
+          min-width: 900px;
         }
 
         .history-table th,
@@ -649,6 +866,104 @@ function App() {
         .history-empty h3 {
           margin: 0 0 8px;
           color: #374151;
+        }
+
+        .whatsapp-share-button {
+          background: #168a45 !important;
+          color: #fff !important;
+          border: 1px solid #168a45 !important;
+        }
+
+        .share-modal-overlay {
+          position: fixed;
+          inset: 0;
+          background: rgba(0,0,0,0.55);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          z-index: 9999;
+          padding: 16px;
+        }
+
+        .share-modal {
+          background: #fff;
+          padding: 24px;
+          border-radius: 12px;
+          width: 100%;
+          max-width: 400px;
+          box-shadow: 0 10px 35px rgba(0,0,0,0.2);
+        }
+
+        .share-modal h2 {
+          margin-top: 0;
+          color: #222;
+        }
+
+        .share-modal .field {
+          display: flex;
+          flex-direction: column;
+          gap: 7px;
+        }
+
+        .share-modal .field input {
+          box-sizing: border-box;
+          width: 100%;
+          padding: 12px;
+          border: 1px solid #d1d5db;
+          border-radius: 7px;
+          font: inherit;
+        }
+
+        .saved-number-list {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          margin-top: 10px;
+          max-height: 150px;
+          overflow-y: auto;
+        }
+
+        .saved-number-list button {
+          padding: 10px;
+          text-align: left;
+          border: 1px solid #ddd;
+          border-radius: 6px;
+          background: #fff;
+          cursor: pointer;
+        }
+
+        .saved-number-list button.selected {
+          background: #e8f5e9;
+          border-color: #168a45;
+        }
+
+        .share-modal-actions {
+          display: flex;
+          gap: 10px;
+          margin-top: 22px;
+        }
+
+        .share-modal-actions button {
+          flex: 1;
+          padding: 11px;
+          border-radius: 6px;
+          cursor: pointer;
+        }
+
+        .share-cancel-button {
+          border: 1px solid #ddd;
+          background: #fff;
+        }
+
+        .share-submit-button {
+          border: none;
+          background: #168a45;
+          color: #fff;
+        }
+
+        .share-modal-actions button:disabled {
+          opacity: 0.5;
+          cursor: not-allowed;
         }
 
         @media (max-width: 700px) {
@@ -777,7 +1092,6 @@ function App() {
           ) : filteredInvoiceHistory.length === 0 ? (
             <div className="history-empty">
               <h3>No invoices found</h3>
-
               <p>
                 {invoiceHistory.length === 0
                   ? "Generate an invoice and it will appear here after it is saved to the cloud."
@@ -844,6 +1158,15 @@ function App() {
                       </td>
 
                       <td className="history-actions">
+                        <button
+                          type="button"
+                          className="whatsapp-share-button"
+                          onClick={() => openHistoryInvoiceShare(record)}
+                          disabled={record.pdfExists !== true || mergingPdf}
+                        >
+                          WhatsApp
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => downloadSavedInvoice(record)}
@@ -1076,7 +1399,6 @@ function App() {
             <Section title="GST & Amount">
               <label className="field">
                 <span>Tax Type</span>
-
                 <select
                   value={invoice.taxType}
                   onChange={(e) => update("taxType", e.target.value)}
@@ -1158,14 +1480,25 @@ function App() {
             <div className="preview-header">
               <h2>Live Invoice Preview</h2>
 
-              <button
-                type="button"
-                className="pdf-btn"
-                onClick={generatePdf}
-                disabled={generatingPdf}
-              >
-                {generatingPdf ? "Generating PDF..." : "Download PDF"}
-              </button>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="whatsapp-share-button"
+                  onClick={openNewInvoiceShare}
+                  disabled={generatingPdf || sharingInvoice}
+                >
+                  Share WhatsApp
+                </button>
+
+                <button
+                  type="button"
+                  className="pdf-btn"
+                  onClick={generatePdf}
+                  disabled={generatingPdf || sharingInvoice}
+                >
+                  {generatingPdf ? "Generating PDF..." : "Download PDF"}
+                </button>
+              </div>
             </div>
 
             {pdfError && <p className="pdf-error">{pdfError}</p>}
@@ -1176,15 +1509,12 @@ function App() {
 
               <div className="invoice-company">
                 <h2>{invoice.companyName || "Company Name"}</h2>
-
                 <p>{invoice.companyAddress}</p>
                 <p>GSTIN: {invoice.companyGstin}</p>
-
                 <p>
                   State: {invoice.companyState} | Code:{" "}
                   {invoice.companyStateCode}
                 </p>
-
                 <p>Phone: {invoice.companyPhone}</p>
               </div>
 
@@ -1214,7 +1544,6 @@ function App() {
                   <p>{invoice.consigneeName}</p>
                   <p>{invoice.consigneeAddress}</p>
                   <p>GSTIN: {invoice.consigneeGstin}</p>
-
                   <p>
                     State: {invoice.consigneeState} (
                     {invoice.consigneeStateCode})
@@ -1226,7 +1555,6 @@ function App() {
                   <p>{invoice.buyerName}</p>
                   <p>{invoice.buyerAddress}</p>
                   <p>GSTIN: {invoice.buyerGstin}</p>
-
                   <p>
                     State: {invoice.buyerState} ({invoice.buyerStateCode})
                   </p>
@@ -1326,6 +1654,78 @@ function App() {
               whenever ready.
             </p>
           </aside>
+        </div>
+      )}
+
+      {/* WHATSAPP SHARE POPUP */}
+      {shareModalOpen && (
+        <div
+          className="share-modal-overlay"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !sharingInvoice) {
+              setShareModalOpen(false);
+            }
+          }}
+        >
+          <div className="share-modal">
+            <h2>Share on WhatsApp</h2>
+
+            <label className="field">
+              <span>WhatsApp Number (with country code)</span>
+              <input
+                type="tel"
+                placeholder="Example: 919876543210"
+                value={sharePhone}
+                onChange={(event) => setSharePhone(event.target.value)}
+                autoFocus
+              />
+            </label>
+
+            {savedWhatsappNumbers.length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <strong>Previously Used Numbers</strong>
+
+                <div className="saved-number-list">
+                  {savedWhatsappNumbers.map((contact) => (
+                    <button
+                      key={contact.phone}
+                      type="button"
+                      className={sharePhone === contact.phone ? "selected" : ""}
+                      onClick={() => setSharePhone(contact.phone)}
+                    >
+                      {contact.phone}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {shareError && (
+              <p className="pdf-error" style={{ marginTop: 12 }}>
+                {shareError}
+              </p>
+            )}
+
+            <div className="share-modal-actions">
+              <button
+                type="button"
+                className="share-cancel-button"
+                onClick={() => setShareModalOpen(false)}
+                disabled={sharingInvoice}
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                className="share-submit-button"
+                onClick={handleWhatsAppShare}
+                disabled={sharingInvoice || !sharePhone.trim()}
+              >
+                {sharingInvoice ? "Preparing..." : "Share WhatsApp"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </main>
