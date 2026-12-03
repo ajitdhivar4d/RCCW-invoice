@@ -93,6 +93,9 @@ function App() {
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState([]);
   const [mergingPdf, setMergingPdf] = useState(false);
 
+  // PDF VIEW STATE
+  const [viewingInvoiceId, setViewingInvoiceId] = useState(null);
+
   // WHATSAPP STATE
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [sharePhone, setSharePhone] = useState("");
@@ -344,6 +347,60 @@ function App() {
       setHistoryError(error.message || "Could not load invoice history.");
     } finally {
       setHistoryLoading(false);
+    }
+  };
+
+  // VIEW A SAVED PDF IN A NEW BROWSER TAB
+  const viewSavedInvoice = async (record) => {
+    // Open a blank tab immediately so the browser does not block the popup.
+    const pdfWindow = window.open("about:blank", "_blank");
+
+    if (!pdfWindow) {
+      setHistoryError(
+        "Your browser blocked the PDF tab. Please allow pop-ups for this website and try again.",
+      );
+      return;
+    }
+
+    try {
+      setViewingInvoiceId(record.id);
+      setHistoryError("");
+
+      pdfWindow.document.title = "Loading invoice PDF...";
+      pdfWindow.document.body.innerHTML =
+        '<p style="font-family:Arial,sans-serif;padding:24px">Loading invoice PDF...</p>';
+
+      // DOWNLOAD PDF DATA FROM SUPABASE STORAGE
+      const { data, error } = await supabase.storage
+        .from("invoice-pdfs")
+        .download(record.storage_path);
+
+      if (error) throw error;
+
+      if (!data) {
+        throw new Error("PDF file is missing from Supabase Storage.");
+      }
+
+      // CREATE TEMPORARY URL FOR PDF VIEWING
+      const pdfUrl = URL.createObjectURL(data);
+
+      // OPEN PDF IN THE NEW TAB
+      pdfWindow.location.href = pdfUrl;
+
+      // Keep the URL available while the PDF viewer is open.
+      // It is automatically released when the page is closed.
+      const releaseUrl = () => URL.revokeObjectURL(pdfUrl);
+      pdfWindow.addEventListener("beforeunload", releaseUrl, { once: true });
+    } catch (error) {
+      console.error("Invoice view error:", error);
+
+      pdfWindow.close();
+
+      setHistoryError(error.message || "Could not open this invoice PDF.");
+
+      loadInvoiceHistory();
+    } finally {
+      setViewingInvoiceId(null);
     }
   };
 
@@ -679,8 +736,6 @@ Thank you for your business!`;
       }
     } catch (error) {
       if (error.name === "AbortError") {
-        // User closed the native share sheet.
-        // The invoice and number are already saved.
         return;
       }
 
@@ -872,6 +927,12 @@ Thank you for your business!`;
           background: #168a45 !important;
           color: #fff !important;
           border: 1px solid #168a45 !important;
+        }
+
+        .view-pdf-button {
+          background: #2563eb !important;
+          color: #fff !important;
+          border: 1px solid #2563eb !important;
         }
 
         .share-modal-overlay {
@@ -1158,6 +1219,23 @@ Thank you for your business!`;
                       </td>
 
                       <td className="history-actions">
+                        {/* NEW VIEW PDF BUTTON */}
+                        <button
+                          type="button"
+                          className="view-pdf-button"
+                          onClick={() => viewSavedInvoice(record)}
+                          disabled={
+                            record.pdfExists !== true ||
+                            mergingPdf ||
+                            viewingInvoiceId !== null
+                          }
+                          title="Open invoice PDF in a new tab"
+                        >
+                          {viewingInvoiceId === record.id
+                            ? "Opening..."
+                            : "View PDF"}
+                        </button>
+
                         <button
                           type="button"
                           className="whatsapp-share-button"
